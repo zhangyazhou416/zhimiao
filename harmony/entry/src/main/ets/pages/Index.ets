@@ -1,11 +1,21 @@
-// 知喵鸿蒙端主页面：录音（AudioCapturer）→ 原生分析（libzhimiao.so）→ 结果卡片
-// 另附 3 个内置演示样本（rawfile），无需麦克风即可体验。
+// 知喵鸿蒙端主页面：人猫语音对话
+//   猫 → 人：录音（AudioCapturer）→ 原生分析（libzhimiao.so）→ 普通话翻译 + 朗读
+//   人 → 猫：录音（CoreSpeechKit 离线语音识别）或打字 → 规则映射猫语 → 合成猫叫并播放
 import audio from '@ohos.multimedia.audio';
-import abilityAccessCtrl from '@ohos.abilityAccessCtrl';
 import { BusinessError } from '@ohos.base';
-
-// 原生桥接层导出（C++ 编译产物 libzhimiao.so，接口见 bindings/ohos/napi_zhimiao.cpp）
 import zhimiao from 'libzhimiao.so';
+import {
+  CatTranslation,
+  CatVoiceFeatures,
+  DialogueEntry,
+  translateCatToMandarin,
+  translateHumanToCat
+} from '../services/CatTranslateService';
+import { MeowVoiceSpec } from '../services/MeowSynth';
+import { MeowAudioPlayer } from '../services/MeowAudioPlayer';
+import { MandarinSpeaker } from '../services/MandarinSpeaker';
+import { HumanSpeechListener, HumanSpeechRecognizer } from '../services/HumanSpeechRecognizer';
+import { requestMicrophonePermission } from '../services/MicPermission';
 
 // 与 C++ 端 ZmAnalysisResult（api.h）对应的 JS 对象结构
 interface AnalysisResult {
@@ -20,38 +30,58 @@ interface AnalysisResult {
   waveformBars: number[];   // 24 个归一化波形条
 }
 
-interface RecordChunk {
-  data: ArrayBuffer;
-}
-
 @Entry
 @Component
 struct Index {
-  // ---- 引擎与录音状态 ----
+  // ---- 引擎与对话状态 ----
   @State engineReady: boolean = false;
   @State engineError: string = '';
+  @State statusText: string = '点按录音，或先试试演示样本';
+  @State dialogueMode: string = 'cat'; // 'cat' 猫→人 | 'human' 人→猫
+  @State dialogueEntries: DialogueEntry[] = [];
+  @State ttsAvailable: boolean = true;
+
+  // ---- 猫叫录音状态 ----
   @State isRecording: boolean = false;
   @State elapsedSeconds: number = 0;
   @State recordedSamples: number = 0;
-  @State statusText: string = '点按录音，或先试试演示样本';
-  // ---- 分析结果 ----
-  @State hasResult: boolean = false;
-  @State resultLabel: string = '';
-  @State resultConfidence: number = 0;
-  @State resultPitch: number = 0;
-  @State resultDuration: number = 0;
-  @State probs: number[] = [0, 0, 0];
   @State waveformBars: number[] = new Array<number>(24).fill(0.12);
+
+  // ---- 人声识别状态 ----
+  @State isListeningHuman: boolean = false;
+  @State partialHumanText: string = '';
+  @State humanDraft: string = '';
 
   private audioCapturer: audio.AudioCapturer | null = null;
   private recordedChunks: Int16Array[] = [];
   private totalSamples: number = 0;
-  private timerId: number = -1;
-  private nativeHandle: ESObject = null;
   private countUpTimer: number = -1;
+  private nativeHandle: ESObject = null;
+  private entryCounter: number = 0;
+  private listScroller: Scroller = new Scroller();
+  private meowPlayer: MeowAudioPlayer = new MeowAudioPlayer();
+  private mandarinSpeaker: MandarinSpeaker = new MandarinSpeaker();
+  private humanRecognizer: HumanSpeechRecognizer = new HumanSpeechRecognizer();
 
   aboutToAppear(): void {
     this.initializeEngine();
+  }
+
+  aboutToDisappear(): void {
+    if (this.countUpTimer >= 0) {
+      clearInterval(this.countUpTimer);
+      this.countUpTimer = -1;
+    }
+    this.meowPlayer.stop();
+    this.mandarinSpeaker.stop();
+    this.humanRecognizer.release();
+    const capturer: audio.AudioCapturer | null = this.audioCapturer;
+    this.audioCapturer = null;
+    if (capturer !== null) {
+      capturer.stop().then(() => capturer.release()).catch((error: BusinessError) => {
+        hilogError('aboutToDisappear', error);
+      });
+    }
   }
 
   // 从 rawfile 读取模型 JSON 字节并创建原生引擎（external 句柄由 GC 自动释放）
@@ -72,30 +102,38 @@ struct Index {
     }
   }
 
-  // ---- 麦克风权限 ----
-  private async requestMicrophonePermission(): Promise<boolean> {
-    try {
-      const context = getContext(this);
-      const atManager = abilityAccessCtrl.createAtManager();
-      const bundleFlags = 0; // 仅申请本应用权限
-      const tokenID = await atManager.requestPermissionsFromUser(context,
-        ['ohos.permission.MICROPHONE']);
-      // grantStatus: 0 已授权 / -1 未决定 / 2 拒绝（此处只看是否有通过项）
-      const granted = tokenID.authResults.some((status: number) => status === 0);
-      return granted;
-    } catch (error) {
-      hilogError('requestPermission', error as BusinessError);
-      return false;
+  // ---- 模式切换 ----
+  private switchMode(nextMode: string): void {
+    if (this.dialogueMode === nextMode) {
+      return;
     }
+    if (this.isRecording || this.isListeningHuman) {
+      this.statusText = '请先结束当前录音';
+      return;
+    }
+    this.dialogueMode = nextMode;
+    this.statusText = nextMode === 'cat' ? '点按录音，对猫叫一声' : '点按说话，或直接打字';
   }
 
-  // ---- 录音 ----
+  private nextEntryId(): number {
+    this.entryCounter += 1;
+    return this.entryCounter;
+  }
+
+  private appendEntry(entry: DialogueEntry): void {
+    this.dialogueEntries = this.dialogueEntries.concat([entry]);
+    setTimeout(() => {
+      this.listScroller.scrollEdge(Edge.Bottom);
+    }, 60);
+  }
+
+  // ---- 猫叫录音（8k/16bit/单声道） ----
   private async startRecording(): Promise<void> {
     if (!this.engineReady) {
       this.statusText = '引擎未就绪: ' + this.engineError;
       return;
     }
-    const granted = await this.requestMicrophonePermission();
+    const granted: boolean = await requestMicrophonePermission(getContext(this));
     if (!granted) {
       this.statusText = '未获得麦克风权限，请在设置中允许';
       return;
@@ -106,7 +144,7 @@ struct Index {
     this.recordedSamples = 0;
 
     const streamInfo: audio.AudioStreamInfo = {
-      samplingRate: audio.AudioSampleRate.HZ_8000,
+      samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_8000,
       channels: audio.AudioChannel.CHANNEL_1,
       sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
       encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
@@ -131,7 +169,7 @@ struct Index {
     });
     await this.audioCapturer.start();
     this.isRecording = true;
-    this.statusText = '录音中… 对猫叫按住手机';
+    this.statusText = '录音中… 对猫叫一声';
     this.countUpTimer = setInterval(() => {
       this.elapsedSeconds += 1;
     }, 1000);
@@ -142,7 +180,9 @@ struct Index {
       clearInterval(this.countUpTimer);
       this.countUpTimer = -1;
     }
-    if (this.audioCapturer === null) return;
+    if (this.audioCapturer === null) {
+      return;
+    }
     this.isRecording = false;
     try {
       await this.audioCapturer.stop();
@@ -168,11 +208,11 @@ struct Index {
     }
     this.statusText = '分析中…';
     const result = zhimiao.analyzePcm(this.nativeHandle, merged, merged.length, 1, 8000) as AnalysisResult;
-    this.applyResult(result, '录音分析');
+    this.applyResult(result, '录音');
   }
 
   // 演示样本：rawfile 里的 WAV 字节直接进原生分析（无需麦克风）
-  private analyzeDemoSample(rawfileName: string): void {
+  private analyzeDemoSample(rawfileName: string, sampleLabel: string): void {
     if (!this.engineReady) {
       this.statusText = '引擎未就绪';
       return;
@@ -182,7 +222,7 @@ struct Index {
       const wavBytes: Uint8Array = context.resourceManager.getRawFileContentSync(rawfileName);
       this.statusText = '分析中…';
       const result = zhimiao.analyzeWavBytes(this.nativeHandle, wavBytes) as AnalysisResult;
-      this.applyResult(result, '演示样本');
+      this.applyResult(result, sampleLabel);
     } catch (error) {
       const bizError = error as BusinessError;
       this.statusText = '演示样本分析失败: ' + bizError.message;
@@ -190,130 +230,406 @@ struct Index {
     }
   }
 
+  // 猫叫分析结果 → 普通话翻译 → 对话记录 + 语音播报
   private applyResult(result: AnalysisResult, sourceName: string): void {
-    this.hasResult = true;
-    this.resultLabel = zhimiao.classLabelZh(result.topClass);
-    this.resultConfidence = result.confidence;
-    this.resultPitch = result.pitchHz;
-    this.resultDuration = result.rawDurationSec;
-    this.probs = [result.probs[0], result.probs[1], result.probs[2]];
+    const label: string = zhimiao.classLabelZh(result.topClass);
     this.waveformBars = result.waveformBars.slice(0, 24);
-    const roundedConfidence = Math.round(result.confidence * 1000) / 10;
-    this.statusText = sourceName + ' 完成 · 置信度 ' + roundedConfidence + '%';
+    const confidencePct: number = Math.round(result.confidence * 100);
+    const features: CatVoiceFeatures = {
+      topClass: result.topClass,
+      confidence: result.confidence,
+      pitchHz: result.pitchHz,
+      rawDurationSec: result.rawDurationSec
+    };
+    const mandarin: string = translateCatToMandarin(features);
+    const entry: DialogueEntry = {
+      entryId: this.nextEntryId(),
+      speaker: 'cat',
+      sourceText: '喵～（' + sourceName + '）',
+      translation: mandarin,
+      hint: label + ' · 置信度 ' + confidencePct + '% · 基频 ' + Math.round(result.pitchHz) +
+        ' Hz · 时长 ' + (Math.round(result.rawDurationSec * 100) / 100) + 's',
+      probs: [result.probs[0], result.probs[1], result.probs[2]],
+      voice: null,
+      speakText: mandarin
+    };
+    this.appendEntry(entry);
+    this.statusText = sourceName + ' 翻译完成 · 置信度 ' + confidencePct + '%';
+    this.speakMandarin(mandarin);
+  }
+
+  // ---- 人 → 猫 ----
+  private submitHumanText(text: string): void {
+    const content: string = text.trim();
+    if (content.length === 0) {
+      this.statusText = '还没有听到或输入内容';
+      return;
+    }
+    const translation: CatTranslation = translateHumanToCat(content);
+    const entry: DialogueEntry = {
+      entryId: this.nextEntryId(),
+      speaker: 'human',
+      sourceText: content,
+      translation: translation.catText,
+      hint: translation.catMeaning,
+      probs: [],
+      voice: translation.voice,
+      speakText: ''
+    };
+    this.appendEntry(entry);
+    this.humanDraft = '';
+    this.statusText = '已翻译成猫语，正在播放猫叫…';
+    this.meowPlayer.playVoice(translation.voice).then((played: boolean) => {
+      if (played) {
+        this.statusText = '猫语已播放 · 点“再听猫叫”可重听';
+      }
+    }).catch((error: BusinessError) => {
+      this.statusText = '猫叫播放失败: ' + error.message;
+      hilogError('playVoice', error);
+    });
+  }
+
+  private startHumanListening(): void {
+    this.partialHumanText = '';
+    this.statusText = '正在听你说…';
+    const listener: HumanSpeechListener = {
+      onPartialText: (text: string) => {
+        this.partialHumanText = text;
+      },
+      onFinalText: (text: string) => {
+        this.isListeningHuman = false;
+        this.partialHumanText = '';
+        this.submitHumanText(text);
+      },
+      onRecognitionError: (message: string) => {
+        this.isListeningHuman = false;
+        this.partialHumanText = '';
+        this.statusText = message;
+      },
+      onListeningChange: (listening: boolean) => {
+        this.isListeningHuman = listening;
+        if (listening) {
+          this.statusText = '正在听你说…说完点“停止并翻译”';
+        }
+      }
+    };
+    this.humanRecognizer.start(listener, getContext(this)).then((started: boolean) => {
+      if (!started) {
+        this.isListeningHuman = false;
+      }
+    }).catch((error: BusinessError) => {
+      this.isListeningHuman = false;
+      this.statusText = '开始说话失败: ' + error.message;
+      hilogError('startHumanListening', error);
+    });
+  }
+
+  private stopHumanListening(): void {
+    if (!this.isListeningHuman) {
+      return;
+    }
+    this.isListeningHuman = false;
+    this.statusText = '识别中…';
+    this.humanRecognizer.stop();
+  }
+
+  // ---- 播放/朗读 ----
+  private replayMeow(voice: MeowVoiceSpec | null): void {
+    if (voice === null) {
+      return;
+    }
+    this.statusText = '正在播放猫语…';
+    this.meowPlayer.playVoice(voice).then((played: boolean) => {
+      if (played) {
+        this.statusText = '猫语已播放';
+      }
+    }).catch((error: BusinessError) => {
+      this.statusText = '猫叫播放失败: ' + error.message;
+      hilogError('replayMeow', error);
+    });
+  }
+
+  private speakMandarin(text: string): void {
+    this.mandarinSpeaker.speak(text).then((started: boolean) => {
+      if (!started) {
+        this.ttsAvailable = false;
+      }
+    }).catch((error: BusinessError) => {
+      this.ttsAvailable = false;
+      hilogError('speakMandarin', error);
+    });
+  }
+
+  private speakEntry(text: string): void {
+    if (text.length === 0) {
+      return;
+    }
+    this.statusText = '正在朗读普通话…';
+    this.mandarinSpeaker.speak(text).then((started: boolean) => {
+      if (!started) {
+        this.ttsAvailable = false;
+        this.statusText = '本机暂不支持语音播报，可查看文字翻译';
+      }
+    }).catch((error: BusinessError) => {
+      this.ttsAvailable = false;
+      hilogError('speakEntry', error);
+    });
+  }
+
+  @Builder
+  DialogueBubble(entry: DialogueEntry) {
+    if (entry.speaker === 'human') {
+      Row() {
+        Column({ space: 6 }) {
+          Text('我说')
+            .fontSize(11)
+            .fontColor('#7a8a7e')
+          Text(entry.sourceText)
+            .fontSize(14)
+            .fontColor('#333333')
+          Text('猫语：' + entry.translation)
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#4a7c59')
+          Text(entry.hint)
+            .fontSize(11)
+            .fontColor('#888888')
+          Button('再听猫叫')
+            .height(30)
+            .fontSize(12)
+            .backgroundColor('#4a7c59')
+            .onClick(() => this.replayMeow(entry.voice))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .padding(12)
+        .borderRadius(14)
+        .backgroundColor('#e9f1ea')
+        .constraintSize({ maxWidth: '86%' })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.End)
+    } else {
+      Row() {
+        Column({ space: 6 }) {
+          Text('猫叫：' + entry.sourceText)
+            .fontSize(11)
+            .fontColor('#9a7b4f')
+          Text(entry.translation)
+            .fontSize(17)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#8a5a1c')
+          Text(entry.hint)
+            .fontSize(11)
+            .fontColor('#888888')
+          if (entry.probs.length === 3) {
+            ForEach([0, 1, 2], (classIndex: number) => {
+              Row({ space: 6 }) {
+                Text(['撒娇抚摸', '讨食', '孤独不安'][classIndex])
+                  .fontSize(10)
+                  .fontColor('#666666')
+                  .width(52)
+                Stack({ alignContent: Alignment.Start }) {
+                  Row()
+                    .width(110)
+                    .height(6)
+                    .backgroundColor('#eeeeee')
+                    .borderRadius(3)
+                  Row()
+                    .width(Math.max(3, entry.probs[classIndex] * 110))
+                    .height(6)
+                    .backgroundColor(['#4a7c59', '#e0a458', '#6c5ce7'][classIndex])
+                    .borderRadius(3)
+                }
+                Text(Math.round(entry.probs[classIndex] * 100) + '%')
+                  .fontSize(10)
+                  .fontColor('#666666')
+                  .width(34)
+                  .textAlign(TextAlign.End)
+              }
+            }, (classIndex: number) => entry.entryId + 'p' + classIndex.toString())
+          }
+          Button('朗读普通话')
+            .height(30)
+            .fontSize(12)
+            .backgroundColor('#8a5a1c')
+            .onClick(() => this.speakEntry(entry.speakText))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .padding(12)
+        .borderRadius(14)
+        .backgroundColor('#fdf3e3')
+        .constraintSize({ maxWidth: '86%' })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Start)
+    }
   }
 
   build() {
-    Column({ space: 14 }) {
-      Text('知喵')
-        .fontSize(30)
+    Column({ space: 10 }) {
+      Text('知喵 · 人猫对话')
+        .fontSize(26)
         .fontWeight(FontWeight.Bold)
-      Text('声学特征推断 · 仅供娱乐参考')
-        .fontSize(12)
+      Text('猫语 ⇄ 普通话 · 声学推断与规则映射，仅供娱乐')
+        .fontSize(11)
         .fontColor('#888888')
+
+      // ---- 模式切换 ----
+      Row({ space: 8 }) {
+        Button('猫语 → 普通话')
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(14)
+          .backgroundColor(this.dialogueMode === 'cat' ? '#4a7c59' : '#e6e4dc')
+          .fontColor(this.dialogueMode === 'cat' ? '#ffffff' : '#555555')
+          .onClick(() => this.switchMode('cat'))
+        Button('普通话 → 猫语')
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(14)
+          .backgroundColor(this.dialogueMode === 'human' ? '#4a7c59' : '#e6e4dc')
+          .fontColor(this.dialogueMode === 'human' ? '#ffffff' : '#555555')
+          .onClick(() => this.switchMode('human'))
+      }
+      .width('92%')
 
       // ---- 状态行 ----
-      Text(this.engineReady ? this.statusText : ('引擎错误: ' + this.engineError))
-        .fontSize(14)
-        .fontColor(this.engineReady ? '#2e7d32' : '#c62828')
-
-      // ---- 波形条 ----
-      Row({ space: 2 }) {
-        ForEach(this.waveformBars, (bar: number) => {
-          Column()
-            .width(10)
-            .height(bar * 80)
-            .backgroundColor('#4a7c59')
-            .borderRadius(3)
-        }, (bar: number, index: number) => index.toString())
+      Text(this.statusText)
+        .fontSize(13)
+        .fontColor('#2e7d32')
+        .textAlign(TextAlign.Center)
+        .padding({ left: 12, right: 12 })
+      if (!this.engineReady && this.engineError.length > 0) {
+        Text('引擎错误：' + this.engineError)
+          .fontSize(11)
+          .fontColor('#c62828')
       }
-      .height(84)
-      .alignItems(VerticalAlign.Bottom)
-      .justifyContent(FlexAlign.Center)
+      if (!this.ttsAvailable) {
+        Text('本机语音播报不可用，已显示文字翻译')
+          .fontSize(11)
+          .fontColor('#999999')
+      }
 
-      // ---- 录音按钮 ----
-      Button(this.isRecording ? '停止录音 (' + this.elapsedSeconds + 's · ' +
-        this.recordedSamples + ' 采样)' : '录音识别')
-        .width(220)
-        .height(48)
-        .fontSize(16)
-        .backgroundColor(this.isRecording ? '#c62828' : '#4a7c59')
-        .onClick(() => {
-          if (this.isRecording) {
-            this.stopRecording();
-          } else {
-            this.startRecording();
-          }
-        })
-
-      // ---- 结果卡片 ----
-      if (this.hasResult) {
+      // ---- 对话记录 ----
+      Scroll(this.listScroller) {
         Column({ space: 10 }) {
-          Text('它的意思是')
-            .fontSize(13)
-            .fontColor('#888888')
-          Text(this.resultLabel)
-            .fontSize(28)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#4a7c59')
-          Text('置信度 ' + Math.round(this.resultConfidence * 100) + '% · 基频 ' +
-            Math.round(this.resultPitch) + ' Hz · 时长 ' +
-            (Math.round(this.resultDuration * 100) / 100) + 's')
-            .fontSize(13)
-            .fontColor('#555555')
-          // 三类概率条
-          ForEach([0, 1, 2], (classIndex: number) => {
-            Row({ space: 8 }) {
-              Text(['撒娇抚摸', '讨食', '孤独不安'][classIndex])
+          if (this.dialogueEntries.length === 0) {
+            Column({ space: 8 }) {
+              Text('还没有对话')
+                .fontSize(14)
+                .fontColor('#999999')
+              Text('在「猫语 → 普通话」录一段猫叫，或在「普通话 → 猫语」对它说句话')
                 .fontSize(12)
-                .width(60)
-              Stack({ alignContent: AlignStart }) {
-                Row()
-                  .width(220)
-                  .height(10)
-                  .backgroundColor('#eeeeee')
-                  .borderRadius(5)
-                Row()
-                  .width(Math.max(4, this.probs[classIndex] * 220))
-                  .height(10)
-                  .backgroundColor(['#4a7c59', '#e0a458', '#6c5ce7'][classIndex])
-                  .borderRadius(5)
-              }
-              Text(Math.round(this.probs[classIndex] * 100) + '%')
-                .fontSize(12)
-                .width(40)
-                .textAlign(TextAlign.End)
+                .fontColor('#999999')
+                .textAlign(TextAlign.Center)
             }
-          }, (classIndex: number) => classIndex.toString())
-          Text('以上为声学特征推断结果，非真实"猫语翻译"')
-            .fontSize(11)
-            .fontColor('#999999')
+            .width('100%')
+            .padding({ top: 40, bottom: 40 })
+            .alignItems(HorizontalAlign.Center)
+          }
+          ForEach(this.dialogueEntries, (entry: DialogueEntry) => {
+            this.DialogueBubble(entry)
+          }, (entry: DialogueEntry) => entry.entryId.toString())
+        }
+        .width('100%')
+        .padding({ left: 4, right: 4, top: 4, bottom: 8 })
+      }
+      .layoutWeight(1)
+      .width('92%')
+      .scrollBar(BarState.Off)
+
+      // ---- 猫语 → 普通话 控制区 ----
+      if (this.dialogueMode === 'cat') {
+        Row({ space: 2 }) {
+          ForEach(this.waveformBars, (bar: number) => {
+            Column()
+              .width(8)
+              .height(bar * 56)
+              .backgroundColor('#4a7c59')
+              .borderRadius(3)
+          }, (bar: number, index: number) => index.toString())
+        }
+        .height(60)
+        .alignItems(VerticalAlign.Bottom)
+        .justifyContent(FlexAlign.Center)
+
+        Button(this.isRecording ? '停止并翻译 (' + this.elapsedSeconds + 's · ' +
+          this.recordedSamples + ' 采样)' : '录猫叫 → 翻译普通话')
+          .width(240)
+          .height(46)
+          .fontSize(15)
+          .backgroundColor(this.isRecording ? '#c62828' : '#4a7c59')
+          .onClick(() => {
+            if (this.isRecording) {
+              this.stopRecording();
+            } else {
+              this.startRecording();
+            }
+          })
+
+        Text('演示样本（无需麦克风）')
+          .fontSize(12)
+          .fontColor('#888888')
+        Row({ space: 8 }) {
+          Button('讨食喵')
+            .height(34)
+            .fontSize(13)
+            .backgroundColor('#e0a458')
+            .onClick(() => this.analyzeDemoSample('demo_food.wav', '讨食喵样本'))
+          Button('撒娇喵')
+            .height(34)
+            .fontSize(13)
+            .backgroundColor('#4a7c59')
+            .onClick(() => this.analyzeDemoSample('demo_brushing.wav', '撒娇喵样本'))
+          Button('孤独喵')
+            .height(34)
+            .fontSize(13)
+            .backgroundColor('#6c5ce7')
+            .onClick(() => this.analyzeDemoSample('demo_isolation.wav', '孤独喵样本'))
+        }
+      }
+
+      // ---- 普通话 → 猫语 控制区 ----
+      if (this.dialogueMode === 'human') {
+        if (this.isListeningHuman || this.partialHumanText.length > 0) {
+          Text('听到：' + (this.partialHumanText.length > 0 ? this.partialHumanText : '正在听…'))
+            .fontSize(12)
+            .fontColor('#555555')
+            .padding({ left: 12, right: 12 })
+        }
+        Button(this.isListeningHuman ? '停止并翻译' : '说话 → 翻译猫语')
+          .width(240)
+          .height(46)
+          .fontSize(15)
+          .backgroundColor(this.isListeningHuman ? '#c62828' : '#4a7c59')
+          .onClick(() => {
+            if (this.isListeningHuman) {
+              this.stopHumanListening();
+            } else {
+              this.startHumanListening();
+            }
+          })
+        Row({ space: 8 }) {
+          TextInput({ text: this.humanDraft, placeholder: '也可打字，如“过来吃饭啦”' })
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(14)
+            .backgroundColor('#ffffff')
+            .onChange((value: string) => {
+              this.humanDraft = value;
+            })
+          Button('→ 猫语')
+            .height(40)
+            .fontSize(14)
+            .backgroundColor('#4a7c59')
+            .onClick(() => this.submitHumanText(this.humanDraft))
         }
         .width('92%')
-        .padding(16)
-        .borderRadius(16)
-        .backgroundColor('#ffffff')
-        .shadow({ radius: 12, color: 'rgba(0,0,0,0.08)', offsetX: 0, offsetY: 4 })
-      }
-
-      // ---- 演示样本 ----
-      Text('演示样本（无需麦克风）')
-        .fontSize(13)
-        .fontColor('#888888')
-      Row({ space: 10 }) {
-        Button('讨食喵')
-          .backgroundColor('#e0a458')
-          .onClick(() => this.analyzeDemoSample('demo_food.wav'))
-        Button('撒娇喵')
-          .backgroundColor('#4a7c59')
-          .onClick(() => this.analyzeDemoSample('demo_brushing.wav'))
-        Button('孤独喵')
-          .backgroundColor('#6c5ce7')
-          .onClick(() => this.analyzeDemoSample('demo_isolation.wav'))
       }
     }
     .width('100%')
     .height('100%')
-    .padding({ top: 30, bottom: 30 })
+    .padding({ top: 24, bottom: 20 })
     .backgroundColor('#f5f4ef')
     .alignItems(HorizontalAlign.Center)
   }

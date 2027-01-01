@@ -17,7 +17,8 @@ harmony/
         ├── cpp/CMakeLists.txt    # 相对路径引用仓库 core/ + bindings/ohos/
         ├── ets/
         │   ├── entryability/EntryAbility.ets
-        │   └── pages/Index.ets   # 录音/波形/概率条/演示样本（完整 UI）
+        │   ├── pages/Index.ets   # 人猫语音对话 UI（双向模式 + 对话气泡）
+        │   └── services/         # 人猫互译规则 / 猫叫合成 / 语音识别 / 普通话播报
         └── resources/
             ├── base/element/     # 应用名、权限说明、启动背景色
             ├── base/media/       # 应用图标（scripts/make_ohos_icon.py 生成）
