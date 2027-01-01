@@ -19,8 +19,12 @@
       }
     ],
     "buildModeSet": [
-      { "name": "debug" },
-      { "name": "release" }
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
     ]
   },
   "modules": [
@@ -28,7 +32,9 @@
       "name": "entry",
       "srcPath": "./entry",
       "targets": [
-        { "name": "default" }
+        {
+          "name": "default"
+        }
       ]
     }
   ]

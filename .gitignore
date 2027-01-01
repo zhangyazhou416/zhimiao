@@ -38,3 +38,5 @@ local.properties
 .clangd
 .clang-format
 .clang-tidy
+# 签名配置含密钥口令与本机证书路径，仅存本机
+.sign/
