@@ -69,6 +69,11 @@ int zm_analyze_pcm(ZmEngine* engine, const int16_t* interleaved_pcm, int32_t sam
 int zm_analyze_pcm_8k(ZmEngine* engine, const float* mono_pcm_8k, int32_t sample_count,
                       ZmAnalysisResult* result_out);
 
+// 文件接口：完整 WAV 文件的内存字节（rawfile 演示样本 / 文件选择器均可用）。
+// 内部解码、混音、重采样到 8 kHz 后走完整分析管线。
+int zm_analyze_wav_bytes(ZmEngine* engine, const uint8_t* wav_bytes, int32_t byte_count,
+                         ZmAnalysisResult* result_out);
+
 // 类别下标 -> 英文标签（"brushing"/"food"/"isolation"），越界返回 "unknown"。
 const char* zm_class_label(int32_t class_index);
 

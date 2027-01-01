@@ -5,6 +5,7 @@
 //   多声道自动混合为单声道（取平均）；
 //   整型样本归一化到 [-1, 1]（除以对应位深的最大值）。
 // 输出归一化与 Meow 原版 App 的 AudioRecord/文件导入路径一致（16 bit -> float）。
+// 解析逻辑统一在 parse_wav_buffer（内存缓冲），文件/内存两种入口共享。
 #include "zhimiao/wav.h"
 
 #include <cmath>
@@ -25,33 +26,11 @@ uint16_t read_u16_le(const uint8_t* bytes) {
     return static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8);
 }
 
-}  // namespace
-
-bool load_wav_file(const char* path, WavData& out, std::string& err) {
-    FILE* file = std::fopen(path, "rb");
-    if (!file) {
-        err = "cannot open file: " + std::string(path);
-        return false;
-    }
-    std::fseek(file, 0, SEEK_END);
-    const long file_size = std::ftell(file);
-    std::fseek(file, 0, SEEK_SET);
-    if (file_size < 12) {
-        std::fclose(file);
-        err = "file too small to be a WAV";
-        return false;
-    }
-    std::vector<uint8_t> file_buffer(static_cast<size_t>(file_size));
-    const size_t bytes_read = std::fread(file_buffer.data(), 1, file_buffer.size(), file);
-    std::fclose(file);
-    if (bytes_read != file_buffer.size()) {
-        err = "read failed";
-        return false;
-    }
-
-    const uint8_t* buffer_start = file_buffer.data();
-    const uint8_t* buffer_end = buffer_start + file_buffer.size();
-    if (std::memcmp(buffer_start, "RIFF", 4) != 0 ||
+// 解析完整 WAV 文件缓冲。buffer 必须在调用期间保持有效（本函数不复制输入）。
+bool parse_wav_buffer(const uint8_t* buffer_start, size_t buffer_size, WavData& out,
+                      std::string& err) {
+    const uint8_t* buffer_end = buffer_start + buffer_size;
+    if (buffer_size < 12 || std::memcmp(buffer_start, "RIFF", 4) != 0 ||
         std::memcmp(buffer_start + 8, "WAVE", 4) != 0) {
         err = "not a RIFF/WAVE file";
         return false;
@@ -163,6 +142,40 @@ bool load_wav_file(const char* path, WavData& out, std::string& err) {
     }
     err.clear();
     return true;
+}
+
+}  // namespace
+
+bool load_wav_file(const char* path, WavData& out, std::string& err) {
+    FILE* file = std::fopen(path, "rb");
+    if (!file) {
+        err = "cannot open file: " + std::string(path);
+        return false;
+    }
+    std::fseek(file, 0, SEEK_END);
+    const long file_size = std::ftell(file);
+    std::fseek(file, 0, SEEK_SET);
+    if (file_size < 12) {
+        std::fclose(file);
+        err = "file too small to be a WAV";
+        return false;
+    }
+    std::vector<uint8_t> file_buffer(static_cast<size_t>(file_size));
+    const size_t bytes_read = std::fread(file_buffer.data(), 1, file_buffer.size(), file);
+    std::fclose(file);
+    if (bytes_read != file_buffer.size()) {
+        err = "read failed";
+        return false;
+    }
+    return parse_wav_buffer(file_buffer.data(), file_buffer.size(), out, err);
+}
+
+bool load_wav_memory(const uint8_t* data, size_t byte_count, WavData& out, std::string& err) {
+    if (data == nullptr || byte_count < 12) {
+        err = "buffer too small to be a WAV";
+        return false;
+    }
+    return parse_wav_buffer(data, byte_count, out, err);
 }
 
 }  // namespace zhimiao

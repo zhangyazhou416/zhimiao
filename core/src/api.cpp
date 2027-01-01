@@ -10,6 +10,7 @@
 
 #include "zhimiao/dsp.h"
 #include "zhimiao/engine.h"
+#include "zhimiao/wav.h"
 
 namespace {
 
@@ -23,6 +24,23 @@ int run_guarded(Func&& body) {
         return body();
     } catch (...) {
         return ZM_ERR_BAD_MODEL;
+    }
+}
+
+// C++ 分析结果 -> C POD 结果（三个分析入口共用，避免重复打包代码）
+void pack_result(const zhimiao::ZmAnalysis& analysis, ZmAnalysisResult* result_out) {
+    result_out->probs[0] = analysis.probs[0];
+    result_out->probs[1] = analysis.probs[1];
+    result_out->probs[2] = analysis.probs[2];
+    result_out->top_class = analysis.top_class;
+    result_out->confidence = analysis.confidence;
+    result_out->pitch_hz = analysis.pitch_hz;
+    result_out->raw_duration_sec = analysis.raw_duration_sec;
+    result_out->clean_duration_sec = analysis.clean_duration_sec;
+    result_out->rms_energy = analysis.rms_energy;
+    result_out->peak_pos = analysis.peak_pos;
+    for (int bar_index = 0; bar_index < 24; ++bar_index) {
+        result_out->waveform_bars[bar_index] = analysis.waveform_bars[bar_index];
     }
 }
 
@@ -88,19 +106,7 @@ int zm_analyze_pcm(ZmEngine* engine, const int16_t* interleaved_pcm, int32_t sam
         if (!engine->analyze(pcm_8k.data(), pcm_8k.size(), true, &analysis, engine_error)) {
             return ZM_ERR_EMPTY_AUDIO;
         }
-        result_out->probs[0] = analysis.probs[0];
-        result_out->probs[1] = analysis.probs[1];
-        result_out->probs[2] = analysis.probs[2];
-        result_out->top_class = analysis.top_class;
-        result_out->confidence = analysis.confidence;
-        result_out->pitch_hz = analysis.pitch_hz;
-        result_out->raw_duration_sec = analysis.raw_duration_sec;
-        result_out->clean_duration_sec = analysis.clean_duration_sec;
-        result_out->rms_energy = analysis.rms_energy;
-        result_out->peak_pos = analysis.peak_pos;
-        for (int bar_index = 0; bar_index < 24; ++bar_index) {
-            result_out->waveform_bars[bar_index] = analysis.waveform_bars[bar_index];
-        }
+        pack_result(analysis, result_out);
         return ZM_OK;
     });
 }
@@ -118,20 +124,34 @@ int zm_analyze_pcm_8k(ZmEngine* engine, const float* mono_pcm_8k, int32_t sample
                              engine_error)) {
             return ZM_ERR_EMPTY_AUDIO;
         }
-        *result_out = ZmAnalysisResult{};
-        result_out->probs[0] = analysis.probs[0];
-        result_out->probs[1] = analysis.probs[1];
-        result_out->probs[2] = analysis.probs[2];
-        result_out->top_class = analysis.top_class;
-        result_out->confidence = analysis.confidence;
-        result_out->pitch_hz = analysis.pitch_hz;
-        result_out->raw_duration_sec = analysis.raw_duration_sec;
-        result_out->clean_duration_sec = analysis.clean_duration_sec;
-        result_out->rms_energy = analysis.rms_energy;
-        result_out->peak_pos = analysis.peak_pos;
-        for (int bar_index = 0; bar_index < 24; ++bar_index) {
-            result_out->waveform_bars[bar_index] = analysis.waveform_bars[bar_index];
+        pack_result(analysis, result_out);
+        return ZM_OK;
+    });
+}
+
+int zm_analyze_wav_bytes(ZmEngine* engine, const uint8_t* wav_bytes, int32_t byte_count,
+                         ZmAnalysisResult* result_out) {
+    if (engine == nullptr || wav_bytes == nullptr || result_out == nullptr) {
+        return ZM_ERR_NULL_ARGUMENT;
+    }
+    if (byte_count < 12) return ZM_ERR_EMPTY_AUDIO;
+    return run_guarded([&]() -> int {
+        // 解码 WAV 内存字节（rawfile / 文件选择器场景）
+        zhimiao::WavData wav_data;
+        std::string decode_error;
+        if (!zhimiao::load_wav_memory(wav_bytes, static_cast<size_t>(byte_count), wav_data,
+                                      decode_error)) {
+            return ZM_ERR_EMPTY_AUDIO;
         }
+        // 任意采样率重采样到 8 kHz（样本为 8 kHz 时是恒等变换）
+        std::vector<float> pcm_8k = zhimiao::dsp::resample_linear(
+            wav_data.samples, wav_data.sample_rate, zhimiao::dsp::TARGET_SR);
+        zhimiao::ZmAnalysis analysis;
+        std::string engine_error;
+        if (!engine->analyze(pcm_8k.data(), pcm_8k.size(), true, &analysis, engine_error)) {
+            return ZM_ERR_EMPTY_AUDIO;
+        }
+        pack_result(analysis, result_out);
         return ZM_OK;
     });
 }

@@ -140,6 +140,40 @@ int main(int argc, char** argv) {
                 heldout_f.probs[0], heldout_f.probs[1], heldout_f.probs[2],
                 heldout_i.probs[0], heldout_i.probs[1], heldout_i.probs[2]);
 
+    // ---- 1c. WAV 内存字节接口（鸿蒙 rawfile / 文件选择器的路径）----
+    std::printf("[1c] WAV 内存字节接口与文件路径结果一致性\n");
+    {
+        const std::string wav_path = assets_dir + "/samples/I_MIN01_EU_FN_BEN01_106.wav";
+        FILE* wav_file = std::fopen(wav_path.c_str(), "rb");
+        check_condition(wav_file != nullptr, "读取样本文件供内存接口测试");
+        if (wav_file != nullptr) {
+            std::fseek(wav_file, 0, SEEK_END);
+            const long wav_size = std::ftell(wav_file);
+            std::fseek(wav_file, 0, SEEK_SET);
+            std::vector<uint8_t> wav_bytes(static_cast<size_t>(wav_size));
+            const size_t bytes_read =
+                std::fread(wav_bytes.data(), 1, wav_bytes.size(), wav_file);
+            std::fclose(wav_file);
+            check_condition(bytes_read == wav_bytes.size(), "样本字节完整读取");
+            ZmAnalysisResult memory_result;
+            const int memory_status = zm_analyze_wav_bytes(engine, wav_bytes.data(),
+                                                           static_cast<int32_t>(wav_bytes.size()),
+                                                           &memory_result);
+            check_condition(memory_status == ZM_OK, "zm_analyze_wav_bytes 返回成功");
+            if (memory_status == ZM_OK && isolation_ok) {
+                // 内存入口与文件入口应给出一致结论（重采样为恒等变换时逐位一致）
+                const double probability_gap =
+                    std::fabs(memory_result.probs[2] - isolation_result.probs[2]);
+                check_condition(memory_result.top_class == 2 && probability_gap < 1e-6,
+                                "内存接口与文件接口结果一致");
+            }
+            ZmAnalysisResult short_buffer_result;
+            check_condition(zm_analyze_wav_bytes(engine, wav_bytes.data(), 8,
+                                                 &short_buffer_result) < 0,
+                            "过短字节缓冲返回错误码");
+        }
+    }
+
     // ---- 2. 数值健全性 ----
     std::printf("[2] 数值健全性\n");
     if (food_ok) {
