@@ -10,8 +10,10 @@
 - [x] C++ 核心库：DSP 特征管线 + 双分支推理引擎 + C ABI（三端绑定唯一入口）
 - [x] 与 Meow 原版语义交叉验证：独立 Python 参考实现对比，234 维特征最大相对差 ≤ 1e-6，融合概率差 ≤ 2.6e-5
 - [x] 自有训练管线重训模型（**根治了上游特征漂移问题**，见下文）
-- [x] 回归测试 20/20 通过，含 3 个"从未见过的猫"的 held-out top-1 断言
-- [ ] 三端桥接落地（JNI / NAPI / FFI 骨架已就位）
+- [x] 回归测试 25/25 通过，含 3 个"从未见过的猫"的 held-out top-1 断言
+- [x] 鸿蒙端完整工程（ArkTS UI + NAPI + CMake + 权限 + rawfile 演示样本），
+      NAPI 经 mock 头语法级验证，真机验证需 DevEco Studio
+- [ ] 安卓/iOS 落地（JNI 骨架已就位，接 Gradle 即可真机联调）
 
 ## 重训模型（关键改进）
 
@@ -51,8 +53,10 @@ zhimiao/
 │   └── train_hybrid.py      # 声学+CNN 训练、融合权重扫描、JSON 导出
 ├── bindings/
 │   ├── android/             # JNI 骨架 + NDK CMake + Kotlin 包装类
-│   ├── ohos/                # NAPI 骨架（鸿蒙 NEXT）
+│   ├── ohos/                # 鸿蒙 NAPI 桥接（完整实现，被 harmony/ 工程引用）
 │   └── flutter/             # dart:ffi 接入计划
+├── harmony/                 # 鸿蒙 NEXT 完整 DevEco 工程（UI/权限/资源/构建链）
+│   └── README.md            # 构建说明（DevEco Studio 5.x / API 12+）
 ├── tools/
 │   ├── zhimiao_cli.cpp      # 命令行验证工具（wav 批量分析）
 │   ├── feature_debug.cpp    # 特征 z-score 体检 / --json-features 全量导出
