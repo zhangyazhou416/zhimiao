@@ -11,6 +11,9 @@ out/
 *.dll
 *.exe
 
+# 数据集与训练缓存（体积大且 CC-BY-NC，不入库；held-out 验证样本单独放 assets/）
+data/
+
 # IDE / 编辑器
 .vs/
 .vscode/
