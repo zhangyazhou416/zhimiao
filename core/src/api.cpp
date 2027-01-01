@@ -11,8 +11,6 @@
 #include "zhimiao/dsp.h"
 #include "zhimiao/engine.h"
 
-using zhimiao::ZmEngine;
-
 namespace {
 
 const char* const kClassLabelsEn[3] = {"brushing", "food", "isolation"};
@@ -38,7 +36,7 @@ ZmEngine* zm_engine_create_from_json(const char* json_text, size_t json_length,
         return nullptr;
     }
     try {
-        ZmEngine* engine = new ZmEngine();
+        zhimiao::ZmEngine* engine = new zhimiao::ZmEngine();
         std::string load_error;
         if (!engine->load_from_json_text(std::string(json_text, json_length), load_error)) {
             delete engine;
@@ -85,7 +83,7 @@ int zm_analyze_pcm(ZmEngine* engine, const int16_t* interleaved_pcm, int32_t sam
         std::vector<float> pcm_8k =
             zhimiao::dsp::resample_linear(mono_samples, sample_rate, zhimiao::dsp::TARGET_SR);
         // 第 3 步：完整分析
-        ZmAnalysis analysis;
+        zhimiao::ZmAnalysis analysis;
         std::string engine_error;
         if (!engine->analyze(pcm_8k.data(), pcm_8k.size(), true, &analysis, engine_error)) {
             return ZM_ERR_EMPTY_AUDIO;
@@ -114,7 +112,7 @@ int zm_analyze_pcm_8k(ZmEngine* engine, const float* mono_pcm_8k, int32_t sample
     }
     if (sample_count <= 0) return ZM_ERR_EMPTY_AUDIO;
     return run_guarded([&]() -> int {
-        ZmAnalysis analysis;
+        zhimiao::ZmAnalysis analysis;
         std::string engine_error;
         if (!engine->analyze(mono_pcm_8k, static_cast<size_t>(sample_count), true, &analysis,
                              engine_error)) {

@@ -141,7 +141,7 @@ double percentile(const std::vector<double>& sorted_values, double percent) {
     if (sorted_values.empty()) return 0.0;
     const double rank_index = (percent / 100.0) * (sorted_values.size() - 1);
     const size_t lower_index = static_cast<size_t>(std::floor(rank_index));
-    const size_t upper_index = static_cast<size_t>(std::ceil(rank_index));
+    size_t upper_index = static_cast<size_t>(std::ceil(rank_index));
     const double interpolation_fraction = rank_index - static_cast<double>(lower_index);
     if (lower_index >= sorted_values.size()) return sorted_values.back();
     if (upper_index >= sorted_values.size()) upper_index = sorted_values.size() - 1;

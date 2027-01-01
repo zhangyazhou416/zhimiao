@@ -27,8 +27,17 @@ extern "C" {
 #define ZM_ERR_EMPTY_AUDIO (-3)
 #define ZM_ERR_BAD_SAMPLE_RATE (-4)
 
-// 引擎句柄（内部为 C++ 对象，外部不透明）
+// 引擎句柄（内部为 C++ 对象，外部不透明）。
+// C++ 编译时直接别名到 zhimiao::ZmEngine，避免出现两个同名不完整类型；
+// 纯 C 编译（其他语言 FFI）走不透明 struct 前置声明。
+#ifdef __cplusplus
+namespace zhimiao {
+class ZmEngine;
+}
+typedef zhimiao::ZmEngine ZmEngine;
+#else
 typedef struct ZmEngine ZmEngine;
+#endif
 
 // 分析结果（POD，字段含义与 zhimiao/engine.h 的 ZmAnalysis 相同）
 typedef struct ZmAnalysisResult {
