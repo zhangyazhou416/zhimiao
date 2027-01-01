@@ -1,6 +1,6 @@
-// 知喵鸿蒙端主页面：人猫语音对话
-//   猫 → 人：录音（AudioCapturer）→ 原生分析（libzhimiao.so）→ 普通话翻译 + 朗读
-//   人 → 猫：录音（CoreSpeechKit 离线语音识别）或打字 → 规则映射猫语 → 合成猫叫并播放
+// 知喵鸿蒙端主页面：聊天式人猫语音对话
+//   猫 → 人：按住录猫叫（AudioCapturer）→ 原生分析（libzhimiao.so）→ 普通话翻译 + 朗读
+//   人 → 猫：按住说话（CoreSpeechKit 离线语音识别）或打字 → 猫语映射 → 合成猫叫并播放
 import audio from '@ohos.multimedia.audio';
 import { BusinessError } from '@ohos.base';
 import zhimiao from 'libzhimiao.so';
@@ -36,7 +36,7 @@ struct Index {
   // ---- 引擎与对话状态 ----
   @State engineReady: boolean = false;
   @State engineError: string = '';
-  @State statusText: string = '点按录音，或先试试演示样本';
+  @State statusText: string = '按住下方按钮说话，松手即翻译';
   @State dialogueMode: string = 'cat'; // 'cat' 猫→人 | 'human' 人→猫
   @State dialogueEntries: DialogueEntry[] = [];
   @State ttsAvailable: boolean = true;
@@ -58,6 +58,10 @@ struct Index {
   private countUpTimer: number = -1;
   private nativeHandle: ESObject = null;
   private entryCounter: number = 0;
+  private catHoldActive: boolean = false;
+  private catStarting: boolean = false;
+  private humanHoldActive: boolean = false;
+  private humanStarting: boolean = false;
   private listScroller: Scroller = new Scroller();
   private meowPlayer: MeowAudioPlayer = new MeowAudioPlayer();
   private mandarinSpeaker: MandarinSpeaker = new MandarinSpeaker();
@@ -72,6 +76,8 @@ struct Index {
       clearInterval(this.countUpTimer);
       this.countUpTimer = -1;
     }
+    this.catHoldActive = false;
+    this.humanHoldActive = false;
     this.meowPlayer.stop();
     this.mandarinSpeaker.stop();
     this.humanRecognizer.release();
@@ -93,7 +99,7 @@ struct Index {
       this.engineReady = this.nativeHandle !== null && this.nativeHandle !== undefined;
       this.engineError = this.engineReady ? '' : '模型加载失败';
       if (this.engineReady) {
-        this.statusText = '引擎就绪（版本 ' + zhimiao.version() + '）';
+        this.statusText = '按住下方按钮说话，松手即翻译';
       }
     } catch (error) {
       const bizError = error as BusinessError;
@@ -107,12 +113,12 @@ struct Index {
     if (this.dialogueMode === nextMode) {
       return;
     }
-    if (this.isRecording || this.isListeningHuman) {
-      this.statusText = '请先结束当前录音';
+    if (this.isRecording || this.isListeningHuman || this.catStarting || this.humanStarting) {
+      this.statusText = '请先松开当前录音';
       return;
     }
     this.dialogueMode = nextMode;
-    this.statusText = nextMode === 'cat' ? '点按录音，对猫叫一声' : '点按说话，或直接打字';
+    this.statusText = nextMode === 'cat' ? '按住按钮录猫叫，松手转普通话' : '按住按钮说人话，松手转猫语';
   }
 
   private nextEntryId(): number {
@@ -127,52 +133,101 @@ struct Index {
     }, 60);
   }
 
-  // ---- 猫叫录音（8k/16bit/单声道） ----
-  private async startRecording(): Promise<void> {
+  // ---- 猫叫按住录音（8k/16bit/单声道） ----
+  private onCatTouch(event: TouchEvent): void {
+    if (event.type === TouchType.Down) {
+      this.beginCatHold();
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.endCatHold();
+    }
+  }
+
+  private beginCatHold(): void {
+    if (this.catHoldActive || this.catStarting || this.isRecording) {
+      return;
+    }
+    this.catHoldActive = true;
+    this.catStarting = true;
+    this.startRecording().then((started: boolean) => {
+      this.catStarting = false;
+      if (!started) {
+        this.catHoldActive = false;
+        return;
+      }
+      if (!this.catHoldActive && this.isRecording) {
+        this.stopRecording();
+      }
+    }).catch((error: BusinessError) => {
+      this.catStarting = false;
+      this.catHoldActive = false;
+      hilogError('beginCatHold', error);
+    });
+  }
+
+  private endCatHold(): void {
+    if (!this.catHoldActive) {
+      return;
+    }
+    this.catHoldActive = false;
+    if (this.isRecording) {
+      this.stopRecording();
+    }
+  }
+
+  private async startRecording(): Promise<boolean> {
     if (!this.engineReady) {
       this.statusText = '引擎未就绪: ' + this.engineError;
-      return;
+      return false;
     }
     const granted: boolean = await requestMicrophonePermission(getContext(this));
     if (!granted) {
       this.statusText = '未获得麦克风权限，请在设置中允许';
-      return;
+      return false;
     }
     this.recordedChunks = [];
     this.totalSamples = 0;
     this.elapsedSeconds = 0;
     this.recordedSamples = 0;
 
-    const streamInfo: audio.AudioStreamInfo = {
-      samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_8000,
-      channels: audio.AudioChannel.CHANNEL_1,
-      sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
-      encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
-    };
-    const capturerInfo: audio.AudioCapturerInfo = {
-      source: audio.SourceType.SOURCE_TYPE_MIC,
-      capturerFlags: 0
-    };
-    const capturerOptions: audio.AudioCapturerOptions = {
-      streamInfo: streamInfo,
-      capturerInfo: capturerInfo
-    };
-    this.audioCapturer = await audio.createAudioCapturer(capturerOptions);
-    this.audioCapturer.on('readData', (buffer: ArrayBuffer) => {
-      // 每次回调一段 16bit PCM，攒起来等停止后一次性分析
-      const chunk = new Int16Array(buffer);
-      if (chunk.length > 0) {
-        this.recordedChunks.push(chunk);
-        this.totalSamples += chunk.length;
-        this.recordedSamples = this.totalSamples;
-      }
-    });
-    await this.audioCapturer.start();
+    try {
+      const streamInfo: audio.AudioStreamInfo = {
+        samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_8000,
+        channels: audio.AudioChannel.CHANNEL_1,
+        sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+        encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
+      };
+      const capturerInfo: audio.AudioCapturerInfo = {
+        source: audio.SourceType.SOURCE_TYPE_MIC,
+        capturerFlags: 0
+      };
+      const capturerOptions: audio.AudioCapturerOptions = {
+        streamInfo: streamInfo,
+        capturerInfo: capturerInfo
+      };
+      this.audioCapturer = await audio.createAudioCapturer(capturerOptions);
+      this.audioCapturer.on('readData', (buffer: ArrayBuffer) => {
+        // 每次回调一段 16bit PCM，攒起来等松手后一次性分析
+        const chunk = new Int16Array(buffer);
+        if (chunk.length > 0) {
+          this.recordedChunks.push(chunk);
+          this.totalSamples += chunk.length;
+          this.recordedSamples = this.totalSamples;
+        }
+      });
+      await this.audioCapturer.start();
+    } catch (error) {
+      const bizError = error as BusinessError;
+      this.statusText = '开始录音失败: ' + bizError.message;
+      hilogError('startRecording', bizError);
+      this.audioCapturer = null;
+      return false;
+    }
     this.isRecording = true;
-    this.statusText = '录音中… 对猫叫一声';
+    this.statusText = '正在录猫叫…松开结束';
     this.countUpTimer = setInterval(() => {
       this.elapsedSeconds += 1;
     }, 1000);
+    return true;
   }
 
   private async stopRecording(): Promise<void> {
@@ -197,7 +252,7 @@ struct Index {
   // 合并所有 PCM 分片并调用原生分析
   private analyzeRecorded(): void {
     if (this.totalSamples === 0) {
-      this.statusText = '没有录到声音';
+      this.statusText = '没有录到声音，按住多录一小会儿';
       return;
     }
     const merged = new Int16Array(this.totalSamples);
@@ -289,9 +344,50 @@ struct Index {
     });
   }
 
-  private startHumanListening(): void {
+  private onHumanTouch(event: TouchEvent): void {
+    if (event.type === TouchType.Down) {
+      this.beginHumanHold();
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.endHumanHold();
+    }
+  }
+
+  private beginHumanHold(): void {
+    if (this.humanHoldActive || this.humanStarting || this.isListeningHuman) {
+      return;
+    }
+    this.humanHoldActive = true;
+    this.humanStarting = true;
     this.partialHumanText = '';
-    this.statusText = '正在听你说…';
+    this.startHumanListening().then((started: boolean) => {
+      this.humanStarting = false;
+      if (!started) {
+        this.humanHoldActive = false;
+        return;
+      }
+      if (!this.humanHoldActive && this.isListeningHuman) {
+        this.stopHumanListening();
+      }
+    }).catch((error: BusinessError) => {
+      this.humanStarting = false;
+      this.humanHoldActive = false;
+      hilogError('beginHumanHold', error);
+    });
+  }
+
+  private endHumanHold(): void {
+    if (!this.humanHoldActive) {
+      return;
+    }
+    this.humanHoldActive = false;
+    if (this.isListeningHuman) {
+      this.stopHumanListening();
+    }
+  }
+
+  private startHumanListening(): Promise<boolean> {
+    this.partialHumanText = '';
+    this.statusText = '正在听你说…松开结束';
     const listener: HumanSpeechListener = {
       onPartialText: (text: string) => {
         this.partialHumanText = text;
@@ -309,19 +405,11 @@ struct Index {
       onListeningChange: (listening: boolean) => {
         this.isListeningHuman = listening;
         if (listening) {
-          this.statusText = '正在听你说…说完点“停止并翻译”';
+          this.statusText = '正在听你说…松开结束';
         }
       }
     };
-    this.humanRecognizer.start(listener, getContext(this)).then((started: boolean) => {
-      if (!started) {
-        this.isListeningHuman = false;
-      }
-    }).catch((error: BusinessError) => {
-      this.isListeningHuman = false;
-      this.statusText = '开始说话失败: ' + error.message;
-      hilogError('startHumanListening', error);
-    });
+    return this.humanRecognizer.start(listener, getContext(this));
   }
 
   private stopHumanListening(): void {
@@ -380,8 +468,8 @@ struct Index {
   DialogueBubble(entry: DialogueEntry) {
     if (entry.speaker === 'human') {
       Row() {
-        Column({ space: 6 }) {
-          Text('我说')
+        Column({ space: 5 }) {
+          Text('我 · 普通话')
             .fontSize(11)
             .fontColor('#7a8a7e')
           Text(entry.sourceText)
@@ -410,9 +498,12 @@ struct Index {
       .justifyContent(FlexAlign.End)
     } else {
       Row() {
-        Column({ space: 6 }) {
-          Text('猫叫：' + entry.sourceText)
+        Column({ space: 5 }) {
+          Text('猫 · 普通话翻译')
             .fontSize(11)
+            .fontColor('#9a7b4f')
+          Text(entry.sourceText)
+            .fontSize(12)
             .fontColor('#9a7b4f')
           Text(entry.translation)
             .fontSize(17)
@@ -466,27 +557,34 @@ struct Index {
   }
 
   build() {
-    Column({ space: 10 }) {
-      Text('知喵 · 人猫对话')
-        .fontSize(26)
-        .fontWeight(FontWeight.Bold)
-      Text('猫语 ⇄ 普通话 · 声学推断与规则映射，仅供娱乐')
-        .fontSize(11)
-        .fontColor('#888888')
+    Column({ space: 8 }) {
+      // ---- 头部 ----
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('知喵 · 人猫对话')
+            .fontSize(22)
+            .fontWeight(FontWeight.Bold)
+          Text('按住说话 · 松手翻译 · 仅供娱乐')
+            .fontSize(11)
+            .fontColor('#888888')
+        }
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('92%')
 
       // ---- 模式切换 ----
       Row({ space: 8 }) {
         Button('猫语 → 普通话')
           .layoutWeight(1)
-          .height(40)
-          .fontSize(14)
+          .height(36)
+          .fontSize(13)
           .backgroundColor(this.dialogueMode === 'cat' ? '#4a7c59' : '#e6e4dc')
           .fontColor(this.dialogueMode === 'cat' ? '#ffffff' : '#555555')
           .onClick(() => this.switchMode('cat'))
         Button('普通话 → 猫语')
           .layoutWeight(1)
-          .height(40)
-          .fontSize(14)
+          .height(36)
+          .fontSize(13)
           .backgroundColor(this.dialogueMode === 'human' ? '#4a7c59' : '#e6e4dc')
           .fontColor(this.dialogueMode === 'human' ? '#ffffff' : '#555555')
           .onClick(() => this.switchMode('human'))
@@ -495,7 +593,7 @@ struct Index {
 
       // ---- 状态行 ----
       Text(this.statusText)
-        .fontSize(13)
+        .fontSize(12)
         .fontColor('#2e7d32')
         .textAlign(TextAlign.Center)
         .padding({ left: 12, right: 12 })
@@ -518,13 +616,14 @@ struct Index {
               Text('还没有对话')
                 .fontSize(14)
                 .fontColor('#999999')
-              Text('在「猫语 → 普通话」录一段猫叫，或在「普通话 → 猫语」对它说句话')
+              Text('按住下方按钮说话，松手就翻译；也可以点演示样本或打字')
                 .fontSize(12)
                 .fontColor('#999999')
                 .textAlign(TextAlign.Center)
+                .padding({ left: 24, right: 24 })
             }
             .width('100%')
-            .padding({ top: 40, bottom: 40 })
+            .padding({ top: 32, bottom: 32 })
             .alignItems(HorizontalAlign.Center)
           }
           ForEach(this.dialogueEntries, (entry: DialogueEntry) => {
@@ -538,98 +637,99 @@ struct Index {
       .width('92%')
       .scrollBar(BarState.Off)
 
-      // ---- 猫语 → 普通话 控制区 ----
-      if (this.dialogueMode === 'cat') {
-        Row({ space: 2 }) {
-          ForEach(this.waveformBars, (bar: number) => {
-            Column()
-              .width(8)
-              .height(bar * 56)
+      // ---- 底部操作区 ----
+      Column({ space: 8 }) {
+        if (this.dialogueMode === 'cat') {
+          Row({ space: 2 }) {
+            ForEach(this.waveformBars, (bar: number) => {
+              Column()
+                .width(8)
+                .height(bar * 40)
+                .backgroundColor('#4a7c59')
+                .borderRadius(3)
+            }, (bar: number, index: number) => index.toString())
+          }
+          .height(44)
+          .alignItems(VerticalAlign.Bottom)
+          .justifyContent(FlexAlign.Center)
+
+          Row({ space: 8 }) {
+            Button('讨食喵')
+              .layoutWeight(1)
+              .height(30)
+              .fontSize(12)
+              .backgroundColor('#e0a458')
+              .onClick(() => this.analyzeDemoSample('demo_food.wav', '讨食喵样本'))
+            Button('撒娇喵')
+              .layoutWeight(1)
+              .height(30)
+              .fontSize(12)
               .backgroundColor('#4a7c59')
-              .borderRadius(3)
-          }, (bar: number, index: number) => index.toString())
-        }
-        .height(60)
-        .alignItems(VerticalAlign.Bottom)
-        .justifyContent(FlexAlign.Center)
+              .onClick(() => this.analyzeDemoSample('demo_brushing.wav', '撒娇喵样本'))
+            Button('孤独喵')
+              .layoutWeight(1)
+              .height(30)
+              .fontSize(12)
+              .backgroundColor('#6c5ce7')
+              .onClick(() => this.analyzeDemoSample('demo_isolation.wav', '孤独喵样本'))
+          }
+          .width('100%')
 
-        Button(this.isRecording ? '停止并翻译 (' + this.elapsedSeconds + 's · ' +
-          this.recordedSamples + ' 采样)' : '录猫叫 → 翻译普通话')
-          .width(240)
-          .height(46)
-          .fontSize(15)
-          .backgroundColor(this.isRecording ? '#c62828' : '#4a7c59')
-          .onClick(() => {
-            if (this.isRecording) {
-              this.stopRecording();
-            } else {
-              this.startRecording();
-            }
-          })
-
-        Text('演示样本（无需麦克风）')
-          .fontSize(12)
-          .fontColor('#888888')
-        Row({ space: 8 }) {
-          Button('讨食喵')
-            .height(34)
-            .fontSize(13)
-            .backgroundColor('#e0a458')
-            .onClick(() => this.analyzeDemoSample('demo_food.wav', '讨食喵样本'))
-          Button('撒娇喵')
-            .height(34)
-            .fontSize(13)
-            .backgroundColor('#4a7c59')
-            .onClick(() => this.analyzeDemoSample('demo_brushing.wav', '撒娇喵样本'))
-          Button('孤独喵')
-            .height(34)
-            .fontSize(13)
-            .backgroundColor('#6c5ce7')
-            .onClick(() => this.analyzeDemoSample('demo_isolation.wav', '孤独喵样本'))
-        }
-      }
-
-      // ---- 普通话 → 猫语 控制区 ----
-      if (this.dialogueMode === 'human') {
-        if (this.isListeningHuman || this.partialHumanText.length > 0) {
-          Text('听到：' + (this.partialHumanText.length > 0 ? this.partialHumanText : '正在听…'))
-            .fontSize(12)
-            .fontColor('#555555')
-            .padding({ left: 12, right: 12 })
-        }
-        Button(this.isListeningHuman ? '停止并翻译' : '说话 → 翻译猫语')
-          .width(240)
-          .height(46)
-          .fontSize(15)
-          .backgroundColor(this.isListeningHuman ? '#c62828' : '#4a7c59')
-          .onClick(() => {
-            if (this.isListeningHuman) {
-              this.stopHumanListening();
-            } else {
-              this.startHumanListening();
-            }
-          })
-        Row({ space: 8 }) {
-          TextInput({ text: this.humanDraft, placeholder: '也可打字，如“过来吃饭啦”' })
-            .layoutWeight(1)
-            .height(40)
-            .fontSize(14)
-            .backgroundColor('#ffffff')
-            .onChange((value: string) => {
-              this.humanDraft = value;
+          Button(this.isRecording ? '松开结束 · 正在录猫叫 ' + this.elapsedSeconds + 's' :
+            '按住录猫叫 · 松手转普通话')
+            .width('100%')
+            .height(52)
+            .fontSize(16)
+            .backgroundColor(this.isRecording ? '#c62828' : '#4a7c59')
+            .onTouch((event: TouchEvent) => {
+              this.onCatTouch(event);
             })
-          Button('→ 猫语')
-            .height(40)
-            .fontSize(14)
-            .backgroundColor('#4a7c59')
-            .onClick(() => this.submitHumanText(this.humanDraft))
         }
-        .width('92%')
+
+        if (this.dialogueMode === 'human') {
+          if (this.isListeningHuman || this.partialHumanText.length > 0) {
+            Text('听到：' + (this.partialHumanText.length > 0 ? this.partialHumanText : '正在听…'))
+              .fontSize(12)
+              .fontColor('#555555')
+              .padding({ left: 12, right: 12 })
+          }
+          Row({ space: 8 }) {
+            TextInput({ text: this.humanDraft, placeholder: '也可打字，如“过来吃饭啦”' })
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(14)
+              .backgroundColor('#ffffff')
+              .onChange((value: string) => {
+                this.humanDraft = value;
+              })
+            Button('→ 猫语')
+              .height(38)
+              .fontSize(13)
+              .backgroundColor('#8a5a1c')
+              .onClick(() => this.submitHumanText(this.humanDraft))
+          }
+          .width('100%')
+
+          Button(this.isListeningHuman ? '松开结束 · 正在听你说…' :
+            '按住说人话 · 松手转猫语')
+            .width('100%')
+            .height(52)
+            .fontSize(16)
+            .backgroundColor(this.isListeningHuman ? '#c62828' : '#4a7c59')
+            .onTouch((event: TouchEvent) => {
+              this.onHumanTouch(event);
+            })
+        }
       }
+      .width('92%')
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(18)
+      .backgroundColor('#ffffff')
+      .shadow({ radius: 12, color: 'rgba(0,0,0,0.06)', offsetX: 0, offsetY: -2 })
     }
     .width('100%')
     .height('100%')
-    .padding({ top: 24, bottom: 20 })
+    .padding({ top: 18, bottom: 14 })
     .backgroundColor('#f5f4ef')
     .alignItems(HorizontalAlign.Center)
   }
