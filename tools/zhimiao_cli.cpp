@@ -98,10 +98,13 @@ int main(int argc, char** argv) {
             ++failure_count;
             continue;
         }
+        // 任意采样率先统一重采样到 8 kHz（样本恰好 8 kHz 时是恒等变换），
+        // 再走 8k float 专用接口
+        const std::vector<float> pcm_8k = zhimiao::dsp::resample_linear(
+            wav_data.samples, wav_data.sample_rate, zhimiao::dsp::TARGET_SR);
         ZmAnalysisResult result;
-        const int status = zm_analyze_pcm(engine, wav_data.samples.data(),
-                                          static_cast<int32_t>(wav_data.samples.size()), 1,
-                                          wav_data.sample_rate, &result);
+        const int status = zm_analyze_pcm_8k(engine, pcm_8k.data(),
+                                             static_cast<int32_t>(pcm_8k.size()), &result);
         if (status != ZM_OK) {
             std::fprintf(stderr, "分析失败 (%s): 错误码 %d\n", wav_path, status);
             ++failure_count;
