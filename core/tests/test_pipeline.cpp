@@ -33,10 +33,11 @@ void check_condition(bool condition, const char* test_name) {
     }
 }
 
-// 加载模型 + 单个样本并分析，失败返回 false
+// 加载模型 + 单个样本并分析，失败返回 false。
+// wav_filename 是相对 assets 目录的路径（如 "samples/xxx.wav" 或 "samples_heldout/xxx.wav"）
 bool analyze_sample(ZmEngine* engine, const std::string& assets_dir,
-                    const char* wav_filename, ZmAnalysisResult& result_out) {
-    const std::string wav_path = assets_dir + "/samples/" + wav_filename;
+                    const char* wav_relative_path, ZmAnalysisResult& result_out) {
+    const std::string wav_path = assets_dir + "/" + wav_relative_path;
     zhimiao::WavData wav_data;
     std::string error;
     if (!zhimiao::load_wav_file(wav_path.c_str(), wav_data, error)) {
@@ -92,36 +93,52 @@ int main(int argc, char** argv) {
     ZmAnalysisResult brushing_result;
     ZmAnalysisResult isolation_result;
     const bool food_ok =
-        analyze_sample(engine, assets_dir, "F_MIN01_EU_FN_BEN01_102.wav", food_result);
+        analyze_sample(engine, assets_dir, "samples/F_MIN01_EU_FN_BEN01_102.wav", food_result);
     const bool brushing_ok =
-        analyze_sample(engine, assets_dir, "B_BRA01_MC_MN_SIM01_301.wav", brushing_result);
+        analyze_sample(engine, assets_dir, "samples/B_BRA01_MC_MN_SIM01_301.wav", brushing_result);
     const bool isolation_ok =
-        analyze_sample(engine, assets_dir, "I_MIN01_EU_FN_BEN01_106.wav", isolation_result);
+        analyze_sample(engine, assets_dir, "samples/I_MIN01_EU_FN_BEN01_106.wav", isolation_result);
     check_condition(food_ok, "Food 样本分析成功");
     check_condition(brushing_ok, "Brushing 样本分析成功");
     check_condition(isolation_ok, "Isolation 样本分析成功");
 
-    if (food_ok) {
-        // 已知上游问题（详见 README"已知问题"）：Meow 的 Kotlin 运行时特征
-        // 与其训练管线存在漂移（flux_mean 约低 30 倍、contrast_mean_1 /
-        // rolloff95 系统性偏低），导致声学分支对本组样本输出压倒性 I 类，
-        // 融合 top-1 偏移。C++ 移植本身已通过 Python 参考实现交叉验证
-        // （特征最大相对差 <=1e-6），因此这里只做相对排序断言，不做 top-1；
-        // top-1 的根治依赖用自有训练管线重训模型。
-        check_condition(food_result.probs[1] > food_result.probs[0],
-                        "Food 样本: F 概率 > B 概率（相对排序）");
-        std::printf("    probs = [B %.4f, F %.4f, I %.4f]\n", food_result.probs[0],
-                    food_result.probs[1], food_result.probs[2]);
+    if (food_ok && brushing_ok && isolation_ok) {
+        // 重训模型（训练/运行时特征同源，见 train/）后三个内置样本应全部 top-1 正确。
+        // 注意：内置样本属于训练数据分布（CatMeows），高置信度是预期行为；
+        // 真实泛化能力见下方 held-out 断言与 README 的诚实指标。
+        check_condition(food_result.top_class == 1, "内置 Food 样本 -> 讨食(F)");
+        check_condition(brushing_result.top_class == 0, "内置 Brushing 样本 -> 撒娇(B)");
+        check_condition(isolation_result.top_class == 2, "内置 Isolation 样本 -> 孤独(I)");
+        std::printf("    F: [%.3f %.3f %.3f]  B: [%.3f %.3f %.3f]  I: [%.3f %.3f %.3f]\n",
+                    food_result.probs[0], food_result.probs[1], food_result.probs[2],
+                    brushing_result.probs[0], brushing_result.probs[1], brushing_result.probs[2],
+                    isolation_result.probs[0], isolation_result.probs[1], isolation_result.probs[2]);
+    } else {
+        check_condition(false, "三内置样本分析成功（前置条件）");
     }
-    if (brushing_ok) {
-        std::printf("    probs = [B %.4f, F %.4f, I %.4f]\n", brushing_result.probs[0],
-                    brushing_result.probs[1], brushing_result.probs[2]);
-    }
-    if (isolation_ok) {
-        check_condition(isolation_result.top_class == 2, "Isolation 样本 -> 孤独(I)");
-        std::printf("    probs = [B %.4f, F %.4f, I %.4f]\n", isolation_result.probs[0],
-                    isolation_result.probs[1], isolation_result.probs[2]);
-    }
+
+    // ---- 1b. held-out 样本（模型训练时从未见过这两只猫）----
+    std::printf("[1b] held-out 样本（跨猫泛化）\n");
+    ZmAnalysisResult heldout_b, heldout_f, heldout_i;
+    const bool heldout_b_ok =
+        analyze_sample(engine, assets_dir, "samples_heldout/B_BAC01_MC_MN_SIM01_202.wav",
+                       heldout_b);
+    const bool heldout_f_ok =
+        analyze_sample(engine, assets_dir, "samples_heldout/F_CAN01_EU_FN_GIA01_201.wav",
+                       heldout_f);
+    const bool heldout_i_ok =
+        analyze_sample(engine, assets_dir, "samples_heldout/I_BLE01_EU_FN_DEL01_101.wav",
+                       heldout_i);
+    check_condition(heldout_b_ok && heldout_b.top_class == 0,
+                    "held-out B 样本 -> 撒娇(B)");
+    check_condition(heldout_f_ok && heldout_f.top_class == 1,
+                    "held-out F 样本 -> 讨食(F)");
+    check_condition(heldout_i_ok && heldout_i.top_class == 2,
+                    "held-out I 样本 -> 孤独(I)");
+    std::printf("    held-out 概率: B=[%.3f %.3f %.3f] F=[%.3f %.3f %.3f] I=[%.3f %.3f %.3f]\n",
+                heldout_b.probs[0], heldout_b.probs[1], heldout_b.probs[2],
+                heldout_f.probs[0], heldout_f.probs[1], heldout_f.probs[2],
+                heldout_i.probs[0], heldout_i.probs[1], heldout_i.probs[2]);
 
     // ---- 2. 数值健全性 ----
     std::printf("[2] 数值健全性\n");
@@ -146,7 +163,8 @@ int main(int argc, char** argv) {
     if (food_ok) {
         ZmAnalysisResult repeat_result;
         const bool repeat_ok =
-            analyze_sample(engine, assets_dir, "F_MIN01_EU_FN_BEN01_102.wav", repeat_result);
+            analyze_sample(engine, assets_dir, "samples/F_MIN01_EU_FN_BEN01_102.wav",
+                           repeat_result);
         bool identical = repeat_ok;
         if (repeat_ok) {
             for (int class_index = 0; class_index < 3; ++class_index) {
