@@ -56,8 +56,9 @@ struct Parser {
             skip_whitespace();
             if (cursor >= end || *cursor != '"') return fail("expected object key");
             JsonValue key;
+            // parse_string_raw 会消费开头与结尾的引号，光标停在冒号上，
+            // 此处不再额外前进
             if (!parse_string_raw(key.str)) return false;
-            ++cursor;
             skip_whitespace();
             if (cursor >= end || *cursor != ':') return fail("expected ':'");
             ++cursor;
