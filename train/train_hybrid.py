@@ -175,6 +175,10 @@ def train_cnn_branch(train_mel, train_labels, val_mel, val_labels, epochs=80, se
 
     model = MeowCnn()
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=5e-4)
+    # 余弦学习率衰减：前期快、末期精修，配合早停选最优轮次
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=epochs, eta_min=learning_rate * 0.05
+    )
     criterion = nn.CrossEntropyLoss(weight=class_weights)
 
     train_x = torch.tensor(train_mel.reshape(-1, 1, 128, 32))
@@ -187,6 +191,7 @@ def train_cnn_branch(train_mel, train_labels, val_mel, val_labels, epochs=80, se
 
     best_val_accuracy = -1.0
     best_state = copy.deepcopy(model.state_dict())
+    best_epoch = 0
     for epoch in range(epochs):
         model.train()
         epoch_loss = 0.0
@@ -196,6 +201,7 @@ def train_cnn_branch(train_mel, train_labels, val_mel, val_labels, epochs=80, se
             loss.backward()
             optimizer.step()
             epoch_loss += loss.detach().item() * len(batch_x)
+        scheduler.step()
         # 验证（无增强，eval 模式）
         model.eval()
         with torch.no_grad():
@@ -204,11 +210,12 @@ def train_cnn_branch(train_mel, train_labels, val_mel, val_labels, epochs=80, se
         if val_accuracy > best_val_accuracy:
             best_val_accuracy = val_accuracy
             best_state = copy.deepcopy(model.state_dict())
+            best_epoch = epoch + 1
         if (epoch + 1) % 10 == 0 or epoch == 0:
             print(f"  epoch {epoch + 1}/{epochs}  loss={epoch_loss / len(train_labels):.4f}  "
                   f"val_acc={val_accuracy:.3f}  best={best_val_accuracy:.3f}")
     model.load_state_dict(best_state)
-    return model, best_val_accuracy
+    return model, best_val_accuracy, best_epoch
 
 
 # --------------------------------------------------------------------------
@@ -259,9 +266,9 @@ def main():
     parser.add_argument("--output-model", default=os.path.join(
         _HERE, "..", "assets", "models", "cat_ai_model.json"))
     parser.add_argument("--report", default=os.path.join(_HERE, "..", "data", "train_report.json"))
-    parser.add_argument("--epochs", type=int, default=80)
+    parser.add_argument("--epochs", type=int, default=160)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--epochs-cnn", type=int, default=80)
+    parser.add_argument("--epochs-cnn", type=int, default=160)
     args = parser.parse_args()
 
     print("== 1. 加载缓存 ==")
@@ -301,10 +308,11 @@ def main():
     )
 
     print("== 4. CNN 分支 ==")
-    model, best_val_accuracy = train_cnn_branch(train_mel, train_labels, mel[val_idx],
-                                                labels[val_idx], epochs=args.epochs_cnn,
-                                                seed=used_seed)
-    print(f"  最优验证准确率: {best_val_accuracy:.3f}")
+    model, best_val_accuracy, best_epoch = train_cnn_branch(
+        train_mel, train_labels, mel[val_idx], labels[val_idx],
+        epochs=args.epochs_cnn, seed=used_seed
+    )
+    print(f"  最优验证准确率: {best_val_accuracy:.3f}（epoch {best_epoch}）")
 
     print("== 5. 融合权重扫描（验证集） ==")
     # 各分支验证集概率
@@ -324,7 +332,25 @@ def main():
             best_val_fused, best_w = accuracy, float(w)
     print(f"  最优 w_acoustic={best_w:.2f}  val_fused_acc={best_val_fused:.3f}")
 
-    print("== 6. 测试集评估 ==")
+    print("== 6. 最终模型：在 train+val 上重训 ==")
+    # 超参（k/alpha/w/轮次）已全部用验证集选定；现在把验证集并入训练集重训，
+    # 榨干这 440 个样本的价值。测试集从头到尾不参与任何选择。
+    non_test_orig = np.concatenate([train_idx, val_idx])
+    non_test_source = set(non_test_orig.tolist())
+    final_aug_rows = np.nonzero([s in non_test_source for s in aug_source])[0]
+    final_features = np.concatenate([features[non_test_orig], features_aug[final_aug_rows]])
+    final_mel = np.concatenate([mel[non_test_orig], mel_aug[final_aug_rows]])
+    final_labels = np.concatenate([labels[non_test_orig], labels[aug_source[final_aug_rows]]])
+    print(f"  最终训练集: {len(final_features)}（原始 {len(non_test_orig)} + 增强 {len(final_aug_rows)}）")
+
+    scaler, selector, classifier, _, _ = train_acoustic_branch(
+        final_features, final_labels, features[val_idx], labels[val_idx],
+        alpha_values=(chosen_alpha,), k_values=(chosen_k,)
+    )
+    model, _, _ = train_cnn_branch(final_mel, final_labels, mel[val_idx], labels[val_idx],
+                                   epochs=max(best_epoch, 20), seed=used_seed)
+
+    print("== 7. 测试集评估 ==")
     scaled_test = scaler.transform(features[test_idx])
     acoustic_test_probs = classifier.predict_proba(selector.transform(scaled_test))
     model.eval()
@@ -360,6 +386,7 @@ def main():
                                 (("train", train_idx), ("val", val_idx), ("test", test_idx))}
                          for name, c in (("B", 0), ("F", 1), ("I", 2))},
         "cnn_best_val_accuracy": best_val_accuracy,
+        "cnn_best_epoch": best_epoch,
         "w_acoustic": best_w,
         "test_accuracy": {"acoustic": acoustic_test_accuracy, "cnn": cnn_test_accuracy,
                           "fused": fused_test_accuracy},
