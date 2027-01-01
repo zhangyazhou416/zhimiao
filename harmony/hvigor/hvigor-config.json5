@@ -1,0 +1,9 @@
+{
+  // 工程级 hvigor 配置(DevEco Studio 26.x / hvigor 6.x 模板)
+  "modelVersion": "6.0.0",
+  "dependencies": {},
+  "execution": {},
+  "logging": {},
+  "debugging": {},
+  "nodeOptions": {}
+}

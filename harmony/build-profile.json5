@@ -14,7 +14,8 @@
             "caseSensitiveCheck": true,
             "useNormalizedOHMUrl": true
           }
-        }
+        },
+        "targetSdkVersion": "26.0.1"
       }
     ],
     "buildModeSet": [
@@ -27,8 +28,7 @@
       "name": "entry",
       "srcPath": "./entry",
       "targets": [
-        { "name": "default" },
-        { "name": "ohosTest" }
+        { "name": "default" }
       ]
     }
   ]

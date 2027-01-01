@@ -6,7 +6,8 @@
       "path": "./src/main/cpp/CMakeLists.txt",
       "arguments": "",
       "cppFlags": "",
-      "abiFilters": ["arm64-v8a"]
+      // arm64 真机 + x86_64 模拟器（DevEco 模拟器镜像为 phone_all_x86）
+      "abiFilters": ["arm64-v8a", "x86_64"]
     }
   },
   "buildOptionSet": [

@@ -25,3 +25,16 @@ data/
 *.log
 *.tmp
 .DS_Store
+
+# 鸿蒙（DevEco Studio / hvigor / ohpm）
+# hvigor-config.json5 与 oh-package-lock.json5 需入库，不在此列
+.hvigor/
+.cache/
+oh_modules/
+.cxx/
+local.properties
+.appanalyzer/
+**/.test
+.clangd
+.clang-format
+.clang-tidy
