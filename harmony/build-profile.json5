@@ -1,0 +1,35 @@
+{
+  // 工程级构建配置。若 DevEco Studio 版本对应的 SDK 字段不同，
+  // 用 IDE 重新生成模板后把 entry/ 与 cpp/ 配置对照搬过来即可。
+  "app": {
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "compatibleSdkVersion": "5.0.0(12)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      { "name": "debug" },
+      { "name": "release" }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        { "name": "default" },
+        { "name": "ohosTest" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "知喵主模块（含 C++ NAPI）",
+  "main": "",
+  "author": "zhimiao",
+  "license": "MIT",
+  "dependencies": {}
+}

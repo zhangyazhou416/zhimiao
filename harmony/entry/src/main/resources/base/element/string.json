@@ -1,0 +1,12 @@
+{
+  "string": [
+    {
+      "name": "EntryAbility_label",
+      "value": "知喵"
+    },
+    {
+      "name": "mic_permission_reason",
+      "value": "录制猫叫声以进行声学分析"
+    }
+  ]
+}

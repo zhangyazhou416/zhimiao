@@ -1,0 +1,12 @@
+{
+  "name": "zhimiao_harmony",
+  "version": "0.1.0",
+  "description": "知喵 - 猫语翻译（鸿蒙端）",
+  "main": "",
+  "author": "zhimiao",
+  "license": "MIT",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.19"
+  }
+}
